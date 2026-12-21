@@ -3231,7 +3231,7 @@ describe('Backend Foundation API Tests', () => {
           return rejectRes
         },
       }
-      validateSearchRequest(rejectReq, rejectRes, () => {})
+      validateSearchRequest(rejectReq, rejectRes, () => { })
       assert.equal(rejectedStatusCode, 400)
       assert.equal(rejectedJson?.code, 'INVALID_QUERY')
     })
