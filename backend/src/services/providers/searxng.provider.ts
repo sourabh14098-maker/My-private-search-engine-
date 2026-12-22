@@ -16,8 +16,33 @@ import {
   isAuthoritativeSource,
   isLowQualityDiscussionSource,
 } from '../ai.service.js'
+import {
+  parseQueryDirectives,
+  isTranslationOrDictionarySite,
+} from '../queryDirective.js'
 
 export { isAuthoritativeSource, isLowQualityDiscussionSource }
+
+/**
+ * Checks whether a raw search result URL is a valid absolute http/https URL with a real hostname.
+ * Rejects malformed empty-host redirect URLs like `http:///go/v1/...` or unsafe schemes.
+ */
+export function isValidSearchResultUrl(rawUrl?: string): boolean {
+  if (!rawUrl || typeof rawUrl !== 'string') return false
+  const trimmed = rawUrl.trim()
+  if (!/^https?:\/\//i.test(trimmed)) return false
+  // Explicitly reject empty-host URLs such as http:///path
+  if (/^https?:\/\/\//i.test(trimmed)) return false
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
+    const host = parsed.hostname.trim()
+    if (!host || !host.includes('.') && host !== 'localhost') return false
+    return true
+  } catch {
+    return false
+  }
+}
 
 export interface SearxngResultItem {
   title?: string
@@ -129,7 +154,8 @@ export function calculateResultRelevance(
   queryTokens: string[],
   cleanQuery: string,
   isTimeSensitive = false,
-  isScienceQuery = false
+  isScienceQuery = false,
+  isTranslationQuery = false
 ): number {
   let score = typeof item.score === 'number' && !Number.isNaN(item.score) ? item.score : 1.0
 
@@ -144,6 +170,7 @@ export function calculateResultRelevance(
   const contentLower = (item.content || item.snippet || '').toLowerCase()
   const urlLower = (item.url || '').toLowerCase()
   const isDiscussion = isLowQualityDiscussionSource(urlLower)
+  const isTranslationSite = isTranslationOrDictionarySite(urlLower)
 
   if (cleanQuery && titleLower.includes(cleanQuery)) {
     score += isDiscussion ? 0.5 : 2.5
@@ -157,6 +184,11 @@ export function calculateResultRelevance(
     if (contentLower.includes(token) || (tokenStem.length >= 4 && contentLower.includes(tokenStem))) {
       score += 0.2
     }
+  }
+
+  // Penalize empty or ultra-short snippets that carry no usable evidence
+  if (contentLower.trim().length < 20) {
+    score -= 0.4
   }
 
   // 1. Domain Authority & Scientific Quality Boost
@@ -202,7 +234,8 @@ export function calculateResultRelevance(
     urlLower.includes('hopkinsmedicine.org') ||
     urlLower.includes('loc.gov') ||
     urlLower.includes('wikipedia.org') ||
-    urlLower.includes('britannica.com')
+    urlLower.includes('britannica.com') ||
+    urlLower.includes('khanacademy.org')
   ) {
     score += 1.5 // Established scientific, medical, and encyclopedic authorities
     if (isScienceQuery) score += 0.8
@@ -224,6 +257,11 @@ export function calculateResultRelevance(
     if (isScienceQuery) {
       score -= 0.8 // Strongly discourage unvetted forum speculation for scientific explanations
     }
+  }
+
+  // 2b. Demote translation/dictionary websites unless user explicitly asked for translation/word meaning
+  if (isTranslationSite && !isTranslationQuery) {
+    score -= 2.5
   }
 
   // 3. Freshness & Recency Boost (for time-sensitive or current affairs queries)
@@ -280,24 +318,41 @@ export function normalizeSearxngWebResults(
   rawResults: SearxngResultItem[],
   query?: string
 ): WebSearchResult[] {
-  const cleanQuery = (query || '').toLowerCase().trim()
-  const queryTokens = cleanQuery.split(/\s+/).filter((t) => t.length > 2)
-  const queryAnalysis = cleanQuery ? classifyQueryIntent(cleanQuery) : undefined
+  const directives = query ? parseQueryDirectives(query) : undefined
+  const effectiveQuery = (directives?.searchQuery || query || '').toLowerCase().trim()
+  const cleanQuery = effectiveQuery
+  const queryTokens = cleanQuery
+    .replace(/[^\p{L}\p{M}\p{N}\s]/gu, ' ')
+    .split(/\s+/)
+    .filter((t) => t.length > 2)
+  const queryAnalysis = query ? classifyQueryIntent(query) : undefined
   const isTimeSensitive = queryAnalysis ? queryAnalysis.isTimeSensitive : false
   const isScienceQuery = queryAnalysis ? queryAnalysis.intent === 'science_education' : false
+  const isTranslationQuery = directives ? directives.isTranslationQuery : false
 
   const dedupMap = new Map<string, { item: SearxngResultItem; engines: Set<string>; calculatedScore: number }>()
 
   for (let i = 0; i < rawResults.length; i++) {
     const item = rawResults[i]
     if (!item || typeof item !== 'object') continue
+    // Drop malformed empty-host redirect URLs (e.g. http:///go/v1/...) when present
+    if (typeof item.url === 'string' && item.url.trim().length > 0 && !isValidSearchResultUrl(item.url)) {
+      continue
+    }
     const canonical = item.url ? canonicalizeUrl(item.url) : `__empty_entry_${i}`
 
     const itemEngines = Array.isArray(item.engines) && item.engines.length > 0
       ? item.engines
       : item.engine ? [item.engine] : []
 
-    const relScore = calculateResultRelevance(item, queryTokens, cleanQuery, isTimeSensitive, isScienceQuery)
+    const relScore = calculateResultRelevance(
+      item,
+      queryTokens,
+      cleanQuery,
+      isTimeSensitive,
+      isScienceQuery,
+      isTranslationQuery
+    )
 
     const existing = dedupMap.get(canonical)
     if (existing) {
@@ -588,7 +643,11 @@ export class SearxngSearchProvider {
       )
     }
 
-    targetUrl.searchParams.set('q', query)
+    // Separate core search intent from explicit language and formatting instructions
+    const directives = parseQueryDirectives(query)
+    const searxngQuery = vertical === 'all' ? directives.searchQuery || query : query
+
+    targetUrl.searchParams.set('q', searxngQuery)
     targetUrl.searchParams.set('format', 'json')
     if (vertical === 'news') {
       targetUrl.searchParams.set('categories', 'news')
